@@ -1,0 +1,697 @@
+---
+title: "The Missing Bicycle Problem"
+author: "Jonathan D. Lumé"
+date: "2026-12-07"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    latex_engine: xelatex
+geometry: margin=1in
+header-includes:
+  - \usepackage{hanging}
+  - \usepackage{booktabs}
+  - \usepackage{xurl}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 8,
+  fig.height = 5,
+  out.width = "95%"
+)
+
+required_packages <- c(
+  "tidyverse", "lubridate", "caret", "pROC",
+  "randomForest", "knitr", "kableExtra"
+)
+
+missing <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing)) {
+  install.packages(missing, repos = "https://cloud.r-project.org")
+}
+
+invisible(lapply(required_packages, library, character.only = TRUE))
+
+set.seed(2026)
+dir.create("data", showWarnings = FALSE)
+```
+
+# Introduction and executive summary
+
+Bicycle-sharing systems must anticipate changes in demand so that bicycles can be available when and where riders need them. Demand changes by hour, day of week, season, and weather. This project investigates whether publicly available calendar and weather information can identify unusually busy hours in a bicycle-sharing system.
+
+The analysis uses the **UCI Bike Sharing Dataset**, specifically its hourly Capital Bikeshare observations from Washington, D.C., covering 2011–2012 (Fanaee-T, 2013-a). The main response variable is the total number of rentals in an hour (`cnt`). Predictor information includes date and time, season, year, month, hour, weekday, holiday and working-day indicators, weather category, temperature, humidity, and wind speed.
+
+The project defines an hour as **high demand** when its rental count is above the 75th percentile of rental counts in the training period. Two classifiers are compared:
+
+1. **Logistic regression**, used as an interpretable baseline.
+2. **Random forest**, a more flexible ensemble-learning method.
+
+To reduce optimistic evaluation, the observations are kept in chronological order. The first 80% of hours are used for model development, and the final 20% form a reserved test period. Rolling-origin cross-validation is used within the training period. The report includes data-quality checks, exploratory plots, a bootstrap comparison of working and non-working days, a Central Limit Theorem simulation, model evaluation, and discussion of limitations.
+
+**Research question:** Can calendar and weather variables identify unusually high-demand hours in the historical bicycle-sharing data?
+
+# Methods and analysis
+
+## Dataset and variables
+
+The source data contain one row per hour. The main variables used in this project are described below.
+
+| Variable | Description | Role |
+|---|---|---|
+| `cnt` | Total bicycle rentals during the hour | Outcome used to define high demand |
+| `season`, `yr`, `mnth` | Season, year, and month | Calendar predictors |
+| `hr`, `weekday` | Hour of day and day of week | Calendar predictors |
+| `holiday`, `workingday` | Holiday and working-day indicators | Calendar predictors |
+| `weathersit` | Categorical weather conditions | Weather predictor |
+| `temp` | Normalized temperature | Weather predictor |
+| `hum` | Normalized humidity | Weather predictor |
+| `windspeed` | Normalized wind speed | Weather predictor |
+| `casual`, `registered` | Counts for two rider groups | Excluded to prevent target leakage |
+
+The original temperature, humidity, and wind-speed fields are normalized. For interpretability, they are converted approximately to Celsius, percent humidity, and kilometers per hour. The analysis does not use `casual` or `registered` as predictors because these two quantities add up to the total rental count. Including them would reveal information about the target rather than provide a genuine prediction.
+
+## Automatic data download and import
+
+The dataset is downloaded from the UCI repository if it is not already present in the local `data` folder. This makes the report reproducible without requiring a manually downloaded CSV file.
+
+```{r data-import}
+zip_url <- paste0(
+  "https://archive.ics.uci.edu/static/public/275/",
+  "bike+sharing+dataset.zip"
+)
+
+zip_path <- file.path("data", "bike_sharing_dataset.zip")
+
+if (!file.exists(zip_path)) {
+  download.file(zip_url, zip_path, mode = "wb", quiet = FALSE)
+}
+
+bike_raw <- readr::read_csv(
+  unz(zip_path, "hour.csv"),
+  show_col_types = FALSE
+)
+
+tibble(
+  observations = nrow(bike_raw),
+  original_variables = ncol(bike_raw),
+  first_record = min(as.Date(bike_raw$dteday)),
+  last_record = max(as.Date(bike_raw$dteday))
+) %>%
+  knitr::kable(
+    caption = "Size and date coverage of the downloaded hourly dataset"
+  )
+```
+
+## Data cleaning and preparation
+
+The date and hour fields are combined into a timestamp, and the observations are sorted chronologically. Numeric category codes are converted into labeled factors. Weather measurements are rescaled for easier interpretation. Rows with missing values in the selected analysis variables are removed.
+
+```{r data-cleaning}
+bike <- bike_raw %>%
+  mutate(
+    date = as.Date(dteday),
+    timestamp = as.POSIXct(date, tz = "UTC") + lubridate::hours(hr),
+    season = factor(
+      season,
+      levels = 1:4,
+      labels = c("Winter", "Spring", "Summer", "Fall")
+    ),
+    year = factor(yr, levels = 0:1, labels = c("2011", "2012")),
+    month = factor(mnth, levels = 1:12, labels = month.abb),
+    hour = factor(hr, levels = 0:23),
+    weekday = factor(
+      weekday,
+      levels = 0:6,
+      labels = c(
+        "Sunday", "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday"
+      )
+    ),
+    holiday = factor(holiday, levels = 0:1, labels = c("No", "Yes")),
+    workingday = factor(
+      workingday,
+      levels = 0:1,
+      labels = c("Non-working day", "Working day")
+    ),
+    weather = factor(
+      weathersit,
+      levels = 1:4,
+      labels = c(
+        "Clear", "Mist/cloudy",
+        "Light rain/snow", "Heavy rain/snow"
+      )
+    ),
+    temperature_c = temp * 47 - 8,
+    humidity_pct = hum * 100,
+    windspeed_kmh = windspeed * 67
+  ) %>%
+  arrange(timestamp) %>%
+  select(
+    date, timestamp, season, year, month, hour, weekday,
+    holiday, workingday, weather, temperature_c,
+    humidity_pct, windspeed_kmh, rentals = cnt
+  ) %>%
+  drop_na()
+
+stopifnot(nrow(bike) > 1000)
+stopifnot(all(bike$rentals >= 0))
+stopifnot(!anyDuplicated(bike$timestamp))
+
+data_checks <- tibble(
+  Check = c(
+    "Rows after cleaning",
+    "Columns used",
+    "Missing values",
+    "Duplicate timestamps",
+    "First timestamp",
+    "Last timestamp"
+  ),
+  Result = c(
+    as.character(nrow(bike)),
+    as.character(ncol(bike)),
+    as.character(sum(is.na(bike))),
+    as.character(sum(duplicated(bike$timestamp))),
+    format(min(bike$timestamp), "%Y-%m-%d %H:%M"),
+    format(max(bike$timestamp), "%Y-%m-%d %H:%M")
+  )
+)
+
+knitr::kable(
+  data_checks,
+  col.names = c("Data-quality check", "Result"),
+  caption = "Data-quality checks after cleaning",
+  align = c("l", "l"),
+  booktabs = TRUE
+)
+```
+
+## Exploratory data analysis
+
+The following summary describes the distribution of hourly rentals. The mean and standard deviation provide measures of typical demand and its variability; the median and quartiles are also reported because rental counts may be skewed.
+
+```{r descriptive-statistics}
+rental_summary <- bike %>%
+  summarise(
+    Mean = mean(rentals),
+    Median = median(rentals),
+    Standard_deviation = sd(rentals),
+    Minimum = min(rentals),
+    First_quartile = quantile(rentals, .25),
+    Third_quartile = quantile(rentals, .75),
+    Maximum = max(rentals)
+  )
+
+knitr::kable(
+  rental_summary,
+  digits = 2,
+  caption = "Descriptive statistics for hourly rentals"
+)
+```
+
+Average rentals by hour of day help reveal the daily demand cycle. The error bars show approximate 95% confidence intervals calculated as the mean plus or minus 1.96 standard errors. This calculation treats observations within an hour category as independent. Because hourly demand can be temporally correlated within and across days, the intervals are interpreted as descriptive indicators of variability rather than definitive inferential comparisons.
+
+```{r hourly-demand}
+hourly_summary <- bike %>%
+  group_by(hour) %>%
+  summarise(
+    mean_rentals = mean(rentals),
+    se = sd(rentals) / sqrt(n()),
+    .groups = "drop"
+  )
+
+ggplot(
+  hourly_summary,
+  aes(x = as.integer(as.character(hour)), y = mean_rentals)
+) +
+  geom_ribbon(
+    aes(
+      ymin = mean_rentals - 1.96 * se,
+      ymax = mean_rentals + 1.96 * se
+    ),
+    alpha = .18
+  ) +
+  geom_line(linewidth = .8) +
+  geom_point(size = 1.5) +
+  labs(
+    title = "Average bicycle rentals by hour",
+    subtitle = "Shaded band represents an approximate 95% confidence interval",
+    x = "Hour of day",
+    y = "Mean hourly rentals"
+  ) +
+  theme_minimal()
+```
+
+Weather may also be associated with demand. The boxplot compares the distribution of hourly rentals across the recorded weather categories.
+
+```{r weather-demand}
+ggplot(bike, aes(x = weather, y = rentals)) +
+  geom_boxplot(outlier.alpha = .12) +
+  labs(
+    title = "Hourly rentals across weather conditions",
+    x = "Weather category",
+    y = "Hourly rentals"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+```
+
+The plots provide a descriptive view of demand patterns. They do not establish that hour of day or weather causes changes in rentals; other factors, including commuting patterns, events, and long-term changes, may contribute.
+
+## Bootstrap inference and simulation
+
+As a secondary statistical analysis, daily mean rentals are compared between working and non-working days. Hourly observations are first aggregated to daily averages so that the bootstrap resamples days rather than treating all hours from the same day as independent. Bootstrap resampling estimates the sampling variability of a statistic by repeatedly drawing samples with replacement (Davison & Hinkley, 1997).
+
+The procedure resamples daily averages independently within the working-day and non-working-day groups. This reduces dependence associated with multiple hourly observations from the same day, but it does not preserve potential temporal dependence between consecutive days. When observations are temporally correlated, block-resampling methods may be more appropriate than independent resampling (Hyndman & Athanasopoulos, 2021-a).
+
+```{r bootstrap-comparison}
+daily_means <- bike %>%
+  group_by(date, workingday) %>%
+  summarise(
+    daily_mean_rentals = mean(rentals),
+    .groups = "drop"
+  )
+
+work_vals <- daily_means %>%
+  filter(workingday == "Working day") %>%
+  pull(daily_mean_rentals)
+
+nonwork_vals <- daily_means %>%
+  filter(workingday == "Non-working day") %>%
+  pull(daily_mean_rentals)
+
+observed_difference <- mean(work_vals) - mean(nonwork_vals)
+
+set.seed(2026)
+B <- 2000
+
+boot_difference <- replicate(
+  B,
+  mean(sample(work_vals, length(work_vals), replace = TRUE)) -
+    mean(sample(nonwork_vals, length(nonwork_vals), replace = TRUE))
+)
+
+boot_ci <- quantile(boot_difference, c(.025, .975))
+
+bootstrap_result <- tibble(
+  Contrast = "Working-day minus non-working-day daily mean",
+  Estimated_difference = observed_difference,
+  Bootstrap_standard_error = sd(boot_difference),
+  CI_lower_95 = unname(boot_ci[1]),
+  CI_upper_95 = unname(boot_ci[2])
+)
+
+bootstrap_result_display <- bootstrap_result %>%
+  transmute(
+    Comparison = Contrast,
+    Difference = Estimated_difference,
+    `Bootstrap SE` = Bootstrap_standard_error,
+    `CI lower` = CI_lower_95,
+    `CI upper` = CI_upper_95
+  )
+
+knitr::kable(
+  bootstrap_result_display,
+  digits = 2,
+  caption = "Bootstrap estimate and 95% percentile interval",
+  booktabs = TRUE
+) %>%
+  kableExtra::kable_styling(
+    latex_options = "scale_down",
+    font_size = 9
+  )
+```
+
+A Monte Carlo simulation illustrates the sampling distribution of a sample mean. Repeated samples of 30 daily averages are drawn with replacement, and the mean of each sample is recorded. The resulting histogram illustrates the Central Limit Theorem under an independent-sampling approximation. A sample size of 30 is a practical rule of thumb, not a guarantee of approximate normality. The shape of the sampling distribution also depends on the underlying distribution and the assumptions governing the observations. Because daily rental observations may exhibit temporal dependence, this simulation should be interpreted as an illustration of the classical Central Limit Theorem rather than a complete representation of the original time series.
+
+```{r clt-simulation}
+set.seed(2026)
+
+clt_means <- replicate(
+  5000,
+  mean(sample(
+    daily_means$daily_mean_rentals,
+    size = 30,
+    replace = TRUE
+  ))
+)
+
+ggplot(tibble(sample_mean = clt_means), aes(x = sample_mean)) +
+  geom_histogram(bins = 40, colour = "white") +
+  labs(
+    title = "Monte Carlo sampling distribution of the mean",
+    subtitle = "5,000 resamples, each containing 30 daily averages",
+    x = "Resampled mean daily rentals",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+```
+
+## Prediction target and train/test design
+
+The target is a binary classification outcome. An hour is labeled `High` if rentals exceed the 75th percentile of the training-period rental counts; all other hours are labeled `Typical`. The cutoff is estimated from training data only and then held fixed for the test period. This project-defined threshold identifies unusually high demand; it is not an official bicycle-shortage threshold.
+
+The observations are split in chronological order: the earliest 80% are used for training and the most recent 20% are reserved for final evaluation. This design better reflects prediction into a later period than a random split, which could mix later observations into the training set.
+
+```{r train-test-split}
+split_row <- floor(.80 * nrow(bike))
+
+train_base <- bike[seq_len(split_row), ]
+test_base <- bike[(split_row + 1):nrow(bike), ]
+
+high_demand_cutoff <- as.numeric(
+  quantile(train_base$rentals, .75, na.rm = TRUE)
+)
+
+make_outcome <- function(dat) {
+  dat %>%
+    mutate(
+      demand_class = factor(
+        if_else(rentals > high_demand_cutoff, "High", "Typical"),
+        levels = c("High", "Typical")
+      )
+    )
+}
+
+train_data <- make_outcome(train_base)
+test_data <- make_outcome(test_base)
+
+split_summary <- tibble(
+  Training_observations = nrow(train_data),
+  Test_observations = nrow(test_data),
+  Training_start = min(train_data$timestamp),
+  Training_end = max(train_data$timestamp),
+  Test_start = min(test_data$timestamp),
+  Test_end = max(test_data$timestamp),
+  High_demand_cutoff_rentals_per_hour = high_demand_cutoff,
+  Training_high_demand_rate = mean(train_data$demand_class == "High"),
+  Test_high_demand_rate = mean(test_data$demand_class == "High")
+)
+
+split_summary_display <- tibble(
+  Measure = c(
+    "Training observations",
+    "Test observations",
+    "Training start",
+    "Training end",
+    "Test start",
+    "Test end",
+    "High-demand cutoff (rentals/hour)",
+    "Training high-demand rate",
+    "Test high-demand rate"
+  ),
+  Value = c(
+    as.character(nrow(train_data)),
+    as.character(nrow(test_data)),
+    format(min(train_data$timestamp), "%Y-%m-%d %H:%M"),
+    format(max(train_data$timestamp), "%Y-%m-%d %H:%M"),
+    format(min(test_data$timestamp), "%Y-%m-%d %H:%M"),
+    format(max(test_data$timestamp), "%Y-%m-%d %H:%M"),
+    as.character(high_demand_cutoff),
+    sprintf("%.3f", mean(train_data$demand_class == "High")),
+    sprintf("%.3f", mean(test_data$demand_class == "High"))
+  )
+)
+
+knitr::kable(
+  split_summary_display,
+  col.names = c("Measure", "Value"),
+  caption = "Chronological split and high-demand definition",
+  align = c("l", "l"),
+  booktabs = TRUE
+)
+```
+
+## Model development and validation
+
+Both models use the same predictor set: season, year, month, hour, weekday, holiday, working-day status, weather, temperature, humidity, and wind speed.
+
+**Logistic regression** estimates the probability that an hour belongs to the high-demand class. It provides a relatively interpretable baseline, although categorical predictors require multiple coefficients and relationships are assumed to be additive on the log-odds scale unless interactions or nonlinear terms are added. Logistic regression is a supervised classification method that estimates the probability of an observation belonging to a particular outcome class using explanatory variables (Kuhn, 2008-a).
+
+**Random forest** combines many decision trees trained on bootstrap samples and random subsets of predictors. It can represent nonlinear patterns and interactions without requiring them to be specified in advance. It is generally less directly interpretable than logistic regression (Breiman, 2001-a).
+
+Model selection involves evaluating competing candidate models and their tuning parameters to identify an approach that provides strong predictive performance while limiting the risk of overfitting (Kuhn, 2008-b).
+
+Rolling-origin cross-validation is used within the training period. Each validation fold predicts a later block of observations using an earlier block for training. This preserves time order during model development and prevents future observations from entering the corresponding training folds. Time-series cross-validation evaluates models using successive training sets and subsequent validation observations (Hyndman & Athanasopoulos, 2021-b). The reserved test period is not used to select the model.
+
+```{r model-training}
+model_formula <- demand_class ~ season + year + month + hour + weekday +
+  holiday + workingday + weather + temperature_c + humidity_pct +
+  windspeed_kmh
+
+n_train <- nrow(train_data)
+initial_window <- floor(.60 * n_train)
+horizon <- min(168, max(1, floor(.10 * n_train)))
+skip_n <- max(0, floor((n_train - initial_window - horizon) / 4))
+
+time_slices <- caret::createTimeSlices(
+  y = seq_len(n_train),
+  initialWindow = initial_window,
+  horizon = horizon,
+  fixedWindow = TRUE,
+  skip = skip_n
+)
+
+ctrl <- caret::trainControl(
+  method = "cv",
+  index = time_slices$train,
+  indexOut = time_slices$test,
+  classProbs = TRUE,
+  summaryFunction = caret::twoClassSummary,
+  savePredictions = "final"
+)
+
+set.seed(2026)
+logistic_fit <- caret::train(
+  model_formula,
+  data = train_data,
+  method = "glm",
+  family = binomial(),
+  metric = "ROC",
+  trControl = ctrl
+)
+
+set.seed(2026)
+forest_fit <- caret::train(
+  model_formula,
+  data = train_data,
+  method = "rf",
+  metric = "ROC",
+  trControl = ctrl,
+  tuneLength = 3,
+  ntree = 300,
+  importance = TRUE
+)
+
+cv_comparison <- tibble(
+  Model = c("Logistic regression", "Random forest"),
+  Cross_validation_ROC_AUC = c(
+    max(logistic_fit$results$ROC, na.rm = TRUE),
+    max(forest_fit$results$ROC, na.rm = TRUE)
+  )
+)
+
+knitr::kable(
+  cv_comparison,
+  digits = 3,
+  caption = "Best rolling-origin cross-validation ROC AUC"
+)
+```
+
+# Results
+
+## Final test-period performance
+
+The final evaluation uses only the held-out later 20% of observations. For both models, a predicted probability of at least 0.50 is classified as `High`. The metrics have the following meanings:
+
+- **Accuracy:** proportion of all hours classified correctly.
+- **Sensitivity (recall):** proportion of actual high-demand hours detected.
+- **Specificity:** proportion of typical-demand hours correctly identified.
+- **Precision:** proportion of predicted high-demand hours that were truly high demand.
+- **F1:** harmonic mean of precision and sensitivity.
+- **ROC AUC:** ability to rank high-demand hours above typical-demand hours across possible probability thresholds.
+
+Accuracy alone can be misleading when classes are imbalanced, so sensitivity, precision, F1, and ROC AUC are also reported. These measures provide complementary perspectives on classification performance (Kuhn, 2008-c).
+
+```{r test-performance}
+logistic_prob <- predict(logistic_fit, test_data, type = "prob")[, "High"]
+forest_prob <- predict(forest_fit, test_data, type = "prob")[, "High"]
+
+logistic_class <- factor(
+  if_else(logistic_prob >= .50, "High", "Typical"),
+  levels = c("High", "Typical")
+)
+
+forest_class <- factor(
+  if_else(forest_prob >= .50, "High", "Typical"),
+  levels = c("High", "Typical")
+)
+
+one_model_metrics <- function(name, truth, predicted, prob) {
+  cm <- caret::confusionMatrix(
+    predicted,
+    truth,
+    positive = "High"
+  )
+
+  roc_obj <- pROC::roc(
+    response = truth,
+    predictor = prob,
+    levels = c("Typical", "High"),
+    direction = "<",
+    quiet = TRUE
+  )
+
+  tibble(
+    Model = name,
+    Accuracy = unname(cm$overall["Accuracy"]),
+    Sensitivity = unname(cm$byClass["Sensitivity"]),
+    Specificity = unname(cm$byClass["Specificity"]),
+    Precision = unname(cm$byClass["Pos Pred Value"]),
+    F1 = unname(cm$byClass["F1"]),
+    ROC_AUC = as.numeric(pROC::auc(roc_obj))
+  )
+}
+
+model_comparison <- bind_rows(
+  one_model_metrics(
+    "Logistic regression",
+    test_data$demand_class,
+    logistic_class,
+    logistic_prob
+  ),
+  one_model_metrics(
+    "Random forest",
+    test_data$demand_class,
+    forest_class,
+    forest_prob
+  )
+)
+
+knitr::kable(
+  model_comparison,
+  digits = 3,
+  caption = "Performance on the reserved chronological test period"
+)
+```
+
+The table above provides the final comparison of the two candidate models on the reserved test period. A model with higher ROC AUC has better overall ranking ability, while sensitivity and precision help assess the practical trade-off between missing busy hours and issuing unnecessary high-demand alerts. ROC AUC summarizes a classifier's ability to distinguish between outcome classes across possible classification thresholds (Kuhn, 2008-d).
+
+```{r confusion-matrices}
+logistic_cm <- caret::confusionMatrix(
+  logistic_class,
+  test_data$demand_class,
+  positive = "High"
+)
+
+forest_cm <- caret::confusionMatrix(
+  forest_class,
+  test_data$demand_class,
+  positive = "High"
+)
+
+knitr::kable(
+  as.data.frame(logistic_cm$table),
+  caption = "Logistic regression confusion matrix"
+)
+
+knitr::kable(
+  as.data.frame(forest_cm$table),
+  caption = "Random forest confusion matrix"
+)
+```
+
+## Random forest variable importance
+
+Variable importance identifies predictors that contribute to a random forest model's predictive performance. These measures can help describe how the fitted model uses predictors, but they do not establish that a predictor has a causal effect on the outcome (Breiman, 2001-b).
+
+```{r variable-importance}
+importance_raw <- caret::varImp(forest_fit)$importance
+
+importance_tbl <- importance_raw %>%
+  tibble::rownames_to_column("Predictor")
+
+importance_column <- if ("Overall" %in% names(importance_tbl)) {
+  "Overall"
+} else {
+  names(importance_tbl)[2]
+}
+
+importance_tbl %>%
+  slice_max(
+    order_by = .data[[importance_column]],
+    n = 12
+  ) %>%
+  ggplot(
+    aes(
+      x = reorder(Predictor, .data[[importance_column]]),
+      y = .data[[importance_column]]
+    )
+  ) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Most important predictors in the random forest",
+    x = NULL,
+    y = "Variable importance"
+  ) +
+  theme_minimal()
+```
+
+## Model selection and final interpretation
+
+The preferred model is selected using rolling-origin cross-validation ROC AUC rather than the held-out test results. The test-period metrics for both models are reported separately to provide a final assessment on observations that were not used during model selection.
+
+```{r selected-model, include=FALSE}
+best_model <- cv_comparison %>%
+  arrange(desc(Cross_validation_ROC_AUC)) %>%
+  slice(1)
+```
+
+The preferred model selected using rolling-origin cross-validation is **`r best_model$Model`**, with a cross-validation ROC AUC of **`r sprintf("%.3f", best_model$Cross_validation_ROC_AUC)`**.
+
+The reserved chronological test-period results for both candidate models are shown in the preceding performance table. These test results provide the final assessment and were not used to select the preferred model.
+
+# Conclusion
+
+This project demonstrates a reproducible machine-learning workflow for identifying unusually high-demand hours using public bicycle-sharing data. It combines data acquisition, cleaning, exploratory visualization, statistical resampling, a chronological train/test split, rolling-origin cross-validation, and two predictive algorithms. Logistic regression provides an interpretable baseline, while random forest offers a more flexible alternative.
+
+If test-period sensitivity and precision are sufficiently strong for an operational use case, a high-demand classifier could help system operators anticipate periods when additional bicycle redistribution or staffing may be useful. The appropriate model depends on the cost of missed high-demand periods relative to unnecessary alerts; a probability threshold other than 0.50 may ultimately be preferable.
+
+Several limitations are important. First, the observations are from Washington, D.C., in 2011–2012 and may not represent current travel behavior or other cities. Second, the data contain system-wide hourly rentals rather than station-level inventory, so this analysis does **not** predict whether a specific station will run out of bicycles. Third, the 75th-percentile threshold is a project-defined definition of unusually high demand, not an official shortage threshold. Fourth, weather and calendar relationships are observational and should not be interpreted causally. Finally, the models do not include live station capacity, real-time bicycle availability, special events, or forecast weather (Fanaee-T, 2013-b).
+
+Future work could use more recent data, station-level trip records, real-time inventory, event calendars, and weather forecasts. It could also compare gradient boosting or other algorithms, tune the classification threshold using an explicit operational cost function, and evaluate performance across multiple future time windows.
+
+# Reproducibility notes
+
+The report downloads the UCI ZIP archive automatically when it is not already available in `data/`. To create the PDF, open this `.Rmd` file in RStudio and select **Knit**. A working LaTeX installation is required. TinyTeX can be installed from R with:
+
+```{r tinytex-install, eval=FALSE}
+install.packages("tinytex")
+tinytex::install_tinytex()
+```
+
+The report is designed to calculate and display empirical results when it is knitted in an R environment with internet access. The code and results should be checked by successfully knitting the report before submission.
+
+# References
+
+\begin{hangparas}{0.5in}{1}
+
+1. Fanaee-T, H. (2013). \textit{Bike Sharing} \textnormal{[Dataset]}. UCI Machine Learning Repository. https://doi.org/10.24432/C5W894
+
+2. Kuhn, M. (2008). Building predictive models in R using the `caret` package. \textit{Journal of Statistical Software}, 28(5), 1--26. https://doi.org/10.18637/jss.v028.i05
+
+3. Breiman, L. (2001). Random forests. \textit{Machine Learning}, 45, 5--32. https://doi.org/10.1023/A:1010933404324
+
+4. Hyndman, R. J., \& Athanasopoulos, G. (2021). \textit{Forecasting: Principles and Practice} (3rd ed.). OTexts. https://otexts.com/fpp3/
+
+5. Davison, A. C., \& Hinkley, D. V. (1997). \textit{Bootstrap Methods and Their Application}. Cambridge University Press. https://doi.org/10.1017/CBO9780511802843
+
+\end{hangparas}
